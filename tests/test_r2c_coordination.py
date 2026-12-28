@@ -1889,6 +1889,329 @@ class R2CCoordinationHubTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([], MANAGER_BROADCASTS)
 
+    def _zone_from_latest_update(self, websocket, zone_id):
+        updates = [
+            json.loads(text)
+            for text in websocket.sent_texts
+            if json.loads(text).get("type") == "zone_update"
+        ]
+        self.assertTrue(updates)
+        return next(zone for zone in updates[-1]["zones"] if zone["zoneId"] == zone_id)
+
+    def _btrx_digest(self, now_ms, seq=1, **overrides):
+        payload = {
+            "type": "btrx_lob_digest",
+            "v": 1,
+            "mapId": "CLIENT-MAP",
+            "zoneId": "spoofed-zone",
+            "guid": "spoofed-guid",
+            "sourceEpoch": "btrx-epoch-1",
+            "seq": seq,
+            "sampleTs": now_ms,
+            "drone": "1sar7DjMtrc4td",
+            "lobs": [
+                {
+                    "srcId": 50203,
+                    "lat": 38.123456,
+                    "lng": -122.654321,
+                    "brg": 137.5,
+                    "hw": 12.0,
+                    "ts": now_ms - 150,
+                    "rssi": -78,
+                    "rng": 180,
+                    "co": 76,
+                    "cls": 1,
+                    "tier": 1,
+                }
+            ],
+            "ownSrcIds": [1201, 3344],
+        }
+        payload.update(overrides)
+        return payload
+
+    async def _activate_btrx(self, websocket, seq=1):
+        await self.hub.handle_message(websocket, {
+            "type": "heartbeat",
+            "seq": seq,
+            "lat": 39.1,
+            "lng": -121.1,
+            "btrxActive": True,
+        })
+
+    async def test_omitted_btrx_active_defaults_false_in_zone_update(self):
+        alpha = self._zone_from_latest_update(self.ws_bravo, "zone-alpha")
+        self.assertIn("btrxActive", alpha)
+        self.assertFalse(alpha["btrxActive"])
+        self.assertFalse(self.hub._connections[self.ws_alpha].btrx_active)
+
+    async def test_btrx_active_transition_forces_immediate_zone_update(self):
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "heartbeat",
+            "seq": 1,
+            "lat": 39.11,
+            "lng": -121.11,
+        })
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "heartbeat",
+            "seq": 2,
+            "lat": 39.12,
+            "lng": -121.12,
+        })
+        self.ws_bravo.sent_texts.clear()
+
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "heartbeat",
+            "seq": 3,
+            "lat": 39.13,
+            "lng": -121.13,
+            "btrxActive": True,
+        })
+        alpha = self._zone_from_latest_update(self.ws_bravo, "zone-alpha")
+        self.assertTrue(alpha["btrxActive"])
+        self.assertTrue(self.hub._connections[self.ws_alpha].btrx_active)
+
+        self.ws_bravo.sent_texts.clear()
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "heartbeat",
+            "seq": 4,
+            "lat": 39.14,
+            "lng": -121.14,
+            "btrxActive": True,
+        })
+        self.assertFalse(any(
+            json.loads(text).get("type") == "zone_update"
+            for text in self.ws_bravo.sent_texts
+        ))
+
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "heartbeat",
+            "seq": 5,
+            "lat": 39.15,
+            "lng": -121.15,
+            "btrxActive": False,
+        })
+        alpha = self._zone_from_latest_update(self.ws_bravo, "zone-alpha")
+        self.assertFalse(alpha["btrxActive"])
+
+    async def test_hello_btrx_active_is_broadcast_and_idle_clears_it(self):
+        ws_charlie = FakeWebSocket()
+        await self.hub.connect(ws_charlie)
+        await self.hub.handle_message(ws_charlie, {
+            "type": "hello",
+            "mapId": "MAP1",
+            "zoneId": "zone-charlie",
+            "guid": "zone-charlie",
+            "name": "Charlie",
+            "lat": 39.3,
+            "lng": -121.3,
+            "btrxActive": True,
+        })
+        charlie = self._zone_from_latest_update(self.ws_bravo, "zone-charlie")
+        self.assertTrue(charlie["btrxActive"])
+
+        self.ws_bravo.sent_texts.clear()
+        await self.hub.handle_message(ws_charlie, {
+            "type": "idle",
+            "reason": "no_active_drones",
+        })
+        charlie = self._zone_from_latest_update(self.ws_bravo, "zone-charlie")
+        self.assertFalse(charlie["online"])
+        self.assertFalse(charlie["btrxActive"])
+        self.assertFalse(self.hub._zones_by_map["MAP1"]["zone-charlie"].btrx_active)
+
+    async def test_btrx_lob_digest_fans_out_only_to_active_peers(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        ws_charlie = FakeWebSocket()
+        await self.hub.connect(ws_charlie)
+        await self.hub.handle_message(ws_charlie, {
+            "type": "hello",
+            "mapId": "MAP1",
+            "zoneId": "zone-charlie",
+            "guid": "zone-charlie",
+            "name": "Charlie",
+            "lat": 40.5,
+            "lng": -122.5,
+        })
+        await self._activate_btrx(self.ws_alpha, seq=11)
+        await self._activate_btrx(self.ws_bravo, seq=12)
+        self.ws_alpha.sent_texts.clear()
+        self.ws_bravo.sent_texts.clear()
+        ws_charlie.sent_texts.clear()
+        zone_updates_before = len(self.hub.zone_state_updates)
+
+        await self.hub.handle_message(
+            self.ws_alpha,
+            self._btrx_digest(now_ms, seq=7),
+        )
+
+        bravo_messages = [json.loads(text) for text in self.ws_bravo.sent_texts]
+        digest = next(
+            item for item in bravo_messages
+            if item.get("type") == "peer_btrx_lob_digest"
+        )
+        self.assertEqual("MAP1", digest["mapId"])
+        self.assertEqual("zone-alpha", digest["fromZoneId"])
+        self.assertEqual(7, digest["seq"])
+        self.assertEqual("btrx-epoch-1", digest["sourceEpoch"])
+        self.assertIn("receivedTs", digest)
+        self.assertEqual(50203, digest["lobs"][0]["srcId"])
+        self.assertEqual([1201, 3344], digest["ownSrcIds"])
+        self.assertNotIn("zoneId", digest)
+        self.assertNotIn("guid", digest)
+        self.assertFalse(any(
+            json.loads(text).get("type") == "peer_btrx_lob_digest"
+            for text in self.ws_alpha.sent_texts
+        ))
+        self.assertFalse(any(
+            json.loads(text).get("type") == "peer_btrx_lob_digest"
+            for text in ws_charlie.sent_texts
+        ))
+        self.assertEqual(zone_updates_before, len(self.hub.zone_state_updates))
+        self.assertNotIn("btrxActive", self.hub.zone_store[("MAP1", "zone-alpha")])
+
+    async def test_btrx_lob_digest_requires_sender_btrx_active(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        await self._activate_btrx(self.ws_bravo, seq=21)
+        before = len(self.ws_bravo.sent_texts)
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms))
+        self.assertEqual(before, len(self.ws_bravo.sent_texts))
+
+    async def test_btrx_lob_digest_rejects_duplicate_and_out_of_order_seq(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        await self._activate_btrx(self.ws_alpha, seq=31)
+        await self._activate_btrx(self.ws_bravo, seq=32)
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms, seq=5))
+        self.hub._connections[self.ws_alpha].last_btrx_digest_ms = 0
+        before = len(self.ws_bravo.sent_texts)
+        duplicate = self._btrx_digest(now_ms, seq=5)
+        duplicate["lobs"][0]["brg"] = 10.0
+        await self.hub.handle_message(self.ws_alpha, duplicate)
+        older = self._btrx_digest(now_ms, seq=4)
+        await self.hub.handle_message(self.ws_alpha, older)
+        self.assertEqual(before, len(self.ws_bravo.sent_texts))
+
+        self.hub._connections[self.ws_alpha].last_btrx_digest_ms = 0
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms, seq=6))
+        messages = [json.loads(text) for text in self.ws_bravo.sent_texts[before:]]
+        digest = next(
+            item for item in messages
+            if item.get("type") == "peer_btrx_lob_digest"
+        )
+        self.assertEqual(6, digest["seq"])
+
+    async def test_btrx_lob_digest_rate_limit_drops_second_digest_within_two_seconds(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        await self._activate_btrx(self.ws_alpha, seq=41)
+        await self._activate_btrx(self.ws_bravo, seq=42)
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms, seq=1))
+        before = len(self.ws_bravo.sent_texts)
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms, seq=2))
+        self.assertEqual(before, len(self.ws_bravo.sent_texts))
+
+    async def test_btrx_lob_digest_drops_invalid_lob_entries_and_rejects_bad_envelope(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        await self._activate_btrx(self.ws_alpha, seq=51)
+        await self._activate_btrx(self.ws_bravo, seq=52)
+        payload = self._btrx_digest(now_ms, seq=1)
+        payload["lobs"].append({
+            "srcId": 0,
+            "lat": 38.1,
+            "lng": -122.6,
+            "brg": 10.0,
+            "hw": 8.0,
+            "ts": now_ms,
+        })
+        before = len(self.ws_bravo.sent_texts)
+        await self.hub.handle_message(self.ws_alpha, payload)
+        digest = next(
+            json.loads(text)
+            for text in self.ws_bravo.sent_texts[before:]
+            if json.loads(text).get("type") == "peer_btrx_lob_digest"
+        )
+        self.assertEqual(1, len(digest["lobs"]))
+        self.assertEqual(50203, digest["lobs"][0]["srcId"])
+
+        self.hub._connections[self.ws_alpha].last_btrx_digest_ms = 0
+        before = len(self.ws_bravo.sent_texts)
+        await self.hub.handle_message(
+            self.ws_alpha,
+            self._btrx_digest(now_ms, seq=2, v=2),
+        )
+        self.assertEqual(before, len(self.ws_bravo.sent_texts))
+
+    async def test_btrx_lob_replay_is_bounded_and_requires_btrx_active(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        await self._activate_btrx(self.ws_alpha, seq=61)
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms, seq=9))
+
+        ws_late = FakeWebSocket()
+        await self.hub.connect(ws_late)
+        await self.hub.handle_message(ws_late, {
+            "type": "hello",
+            "mapId": "MAP1",
+            "zoneId": "zone-late",
+            "guid": "zone-late",
+            "name": "Late",
+            "lat": 39.4,
+            "lng": -121.4,
+        })
+        self.assertFalse(any(
+            json.loads(text).get("type") == "peer_btrx_lob_digest"
+            for text in ws_late.sent_texts
+        ))
+
+        ws_late.sent_texts.clear()
+        await self._activate_btrx(ws_late, seq=62)
+        replayed = [
+            json.loads(text)
+            for text in ws_late.sent_texts
+            if json.loads(text).get("type") == "peer_btrx_lob_digest"
+        ]
+        self.assertEqual(1, len(replayed))
+        self.assertEqual("zone-alpha", replayed[0]["fromZoneId"])
+        self.assertEqual(9, replayed[0]["seq"])
+
+        scope = self.hub._scope_key("legacy", "MAP1")
+        stored = next(iter(self.hub._peer_btrx_by_map[scope].values()))
+        stored["receivedTs"] = now_ms - self.hub.BTRX_LOB_RETENTION_MS - 1
+        ws_late.sent_texts.clear()
+        await self.hub._send_recent_btrx_lobs(ws_late, "legacy", "MAP1", now_ms)
+        self.assertEqual([], ws_late.sent_texts)
+
+    async def test_btrx_lob_digest_does_not_cross_organizations(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        hub = TestHub()
+        org_a_socket = FakeWebSocket()
+        org_b_socket = FakeWebSocket()
+        await hub.connect(
+            org_a_socket,
+            types.SimpleNamespace(id="device-a", organization_id="org-a"),
+        )
+        await hub.connect(
+            org_b_socket,
+            types.SimpleNamespace(id="device-b", organization_id="org-b"),
+        )
+        for websocket, zone_id in (
+            (org_a_socket, "zone-a"),
+            (org_b_socket, "zone-b"),
+        ):
+            await hub.handle_message(websocket, {
+                "type": "hello",
+                "mapId": "SHARED-MAP",
+                "zoneId": zone_id,
+                "guid": zone_id,
+                "name": zone_id,
+                "lat": 39.1,
+                "lng": -121.1,
+                "btrxActive": True,
+            })
+        org_b_socket.sent_texts.clear()
+        await hub.handle_message(org_a_socket, self._btrx_digest(now_ms, seq=1))
+        self.assertFalse(any(
+            json.loads(text).get("type") == "peer_btrx_lob_digest"
+            for text in org_b_socket.sent_texts
+        ))
+
 
 class TrackerTokenNormalizationTest(unittest.TestCase):
     def test_normalize_tracker_token_trims_whitespace(self):
