@@ -76,7 +76,8 @@ Client sends:
   "name": "Alpha",
   "lat": 39.1,
   "lng": -121.1,
-  "caltopoRttMs": 1800
+  "caltopoRttMs": 1800,
+  "btrxActive": false
 }
 ```
 
@@ -102,6 +103,14 @@ Effects:
 - zone state is mirrored into SQL
 - all connected zones on that effective map receive `zone_update`
 - the joining zone receives any recent, still-valid `drone_confirmed` events
+- optional `btrxActive` records whether this zone currently has an airborne
+  BTRX scan session; omitted or non-boolean values are treated as `false`
+- BTRX presence is incident-map only. If the effective coordination key is a
+  `Standalone_*` proximity group, the tracker stores `btrxActive` as `false`
+  even when the client reports `true`
+- a joining zone that reports `btrxActive: true` on a real CalTopo incident
+  map also receives recent `peer_btrx_lob_digest` messages still held in the
+  30-second replay buffer
 - `idleRecommended` and `idleParkSec` are advisory; older clients can ignore
   them and newer clients can use them to park without keeping Cloud Run active
 - `recommendedAppVersionCode` and `updateUrl` are optional upgrade advisories;
@@ -137,7 +146,8 @@ Client sends:
   "seq": 17,
   "lat": 39.1,
   "lng": -121.1,
-  "caltopoRttMs": 1750
+  "caltopoRttMs": 1750,
+  "btrxActive": true
 }
 ```
 
@@ -159,11 +169,19 @@ Server responds:
 Effects:
 
 - zone position, CalTopo RTT, and `lastSeenMs` are refreshed
+- optional `btrxActive` updates the zone's in-memory BTRX presence flag;
+  omitted or non-boolean values are treated as `false`. The flag is forced
+  `false` while the effective coordination key is a `Standalone_*` group
 - standalone zones may rehome to a better effective coordination map
 - leases are extended for drones owned by this zone's `guid`
 - `ownerLeaseExpireTs` reports the furthest lease expiry extended by this
   heartbeat, or `0` if no owner lease was extended
 - all connected zones on affected maps receive `zone_update`
+- heartbeat-driven `zone_update` is normally throttled to
+  `R2C_HEARTBEAT_ZONE_UPDATE_SEC` (60 seconds). A `btrxActive` transition
+  (`false` → `true` or `true` → `false`) forces an immediate `zone_update`
+- a heartbeat that turns `btrxActive` on also replays recent
+  `peer_btrx_lob_digest` messages to that zone
 
 Idle clients may intentionally park their websocket when they have no active
 drones, no owner leases, and no queued confirmation events. Parked clients
@@ -183,6 +201,7 @@ Effects:
 
 - the tracker records the zone as `idle` instead of `online`
 - the tracker retains the parked zone state as `idle` while it remains recent
+- `btrxActive` is cleared, and any buffered LOB digest from that zone is dropped
 - the client may then close the websocket to let Cloud Run stop servicing an
   active request
 
@@ -514,6 +533,122 @@ schedule leaves the safe one-second default in place; 16 seconds is the
 far-field discovery pulse. This still changes only advisory transport cadence,
 not map display or proximity-alert behavior.
 
+## BTRX line-of-bearing relay
+
+BTRX-equipped zones may share compact lines of bearing so peer tablets can
+cross-fix the same `srcId`. The tracker relays validated digests only; it does
+not triangulate, classify searchers, persist LOBs, or accept raw BLE addresses.
+
+BTRX coordination is limited to real CalTopo incident maps. `Standalone_*`
+proximity groups ignore `btrxActive` and do not accept, store, replay, or fan
+out `btrx_lob_digest`. A standalone client that has adopted a nearby mapped
+incident key is on that real map and may participate.
+
+`btrxActive` is stored on the live websocket connection only. It is not written
+to `r2c_zone_state`. `zone_update.zones[]` reports `btrxActive: true` only when
+the zone is online, the connection flag is set, and the effective map is a real
+CalTopo incident map. Disconnect and `idle` clear the flag.
+
+Client sends:
+
+```json
+{
+  "type": "btrx_lob_digest",
+  "v": 1,
+  "mapId": "MAP1",
+  "zoneId": "zone-alpha",
+  "guid": "zone-alpha",
+  "sourceEpoch": "btrx-session-uuid",
+  "seq": 42,
+  "sampleTs": 1798412400000,
+  "drone": "1sar7DjMtrc4td",
+  "lobs": [
+    {
+      "srcId": 50203,
+      "lat": 38.123456,
+      "lng": -122.654321,
+      "brg": 137.5,
+      "hw": 12.0,
+      "ts": 1798412398500,
+      "rssi": -78,
+      "rng": 180,
+      "co": 76,
+      "cls": 1,
+      "tier": 1
+    }
+  ],
+  "ownSrcIds": [1201, 3344]
+}
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `v` | yes | Schema version `1` |
+| `sourceEpoch` | yes | Per-process producer epoch, at most 64 characters |
+| `seq` | yes | Monotonic integer within that epoch |
+| `sampleTs` | yes | Digest build time in epoch milliseconds; rejected if more than 60 seconds ahead of tracker time |
+| `drone` | no | Steering designator, at most 64 characters |
+| `lobs` | yes | At most 12 entries; may be empty when only `ownSrcIds` is sent |
+| `lobs[].srcId` | yes | Firmware `src_id`, `1..65535` |
+| `lobs[].lat`, `lng` | yes | Ray apex |
+| `lobs[].brg` | yes | True bearing in `[0, 360)` |
+| `lobs[].hw` | yes | Half-width in degrees, `(0, 90]` |
+| `lobs[].ts` | yes | Ray time in epoch milliseconds |
+| `lobs[].rssi` | no | Last RSSI in dBm, `-127..0` |
+| `lobs[].rng` | no | Range in meters, `1..5000` |
+| `lobs[].co` | no | Company ID, `0..65535` |
+| `lobs[].cls` | no | Device class, `0..6` |
+| `lobs[].tier` | no | Sender tier `1` or `2`, advisory only |
+| `ownSrcIds` | no | At most 16 confirmed own-aircraft `srcId`s |
+
+The tracker derives organization, effective map, and `fromZoneId` from the
+authenticated websocket, ignores client-supplied `zoneId`/`guid`/`mapId` for
+routing, stamps `receivedTs`, and fans the digest out as
+`peer_btrx_lob_digest`. Invalid LOB entries are dropped individually. The
+message is rejected when the envelope is invalid, the sender is not currently
+`btrxActive`, or the sender exceeds one accepted digest per 2 seconds.
+
+```json
+{
+  "type": "peer_btrx_lob_digest",
+  "v": 1,
+  "mapId": "MAP1",
+  "fromZoneId": "zone-alpha",
+  "sourceEpoch": "btrx-session-uuid",
+  "seq": 42,
+  "sampleTs": 1798412400000,
+  "receivedTs": 1798412400123,
+  "drone": "1sar7DjMtrc4td",
+  "lobs": [
+    {
+      "srcId": 50203,
+      "lat": 38.123456,
+      "lng": -122.654321,
+      "brg": 137.5,
+      "hw": 12.0,
+      "ts": 1798412398500,
+      "rssi": -78,
+      "rng": 180,
+      "co": 76,
+      "cls": 1,
+      "tier": 1
+    }
+  ],
+  "ownSrcIds": [1201, 3344]
+}
+```
+
+Fan-out goes to other online zones on the same organization and effective map
+that currently report `btrxActive`. Unlike advisory aircraft traffic, LOB
+relay is not spatially filtered: tablets at separate launch sites can be more
+than a mile apart. Digests are held in memory for at most 30 seconds for
+reconnect and late-join replay, then discarded. `sourceEpoch + seq` suppresses
+reordered or duplicate digests from the same producer. Tracker logs record
+counts only, never coordinates.
+
+Older trackers ignore the unknown `btrx_lob_digest` type. Clients should send
+digests only when a peer in `zone_update` reports `btrxActive`, which older
+trackers never emit.
 
 Every zone on a map receives `zone_update` payloads like:
 
@@ -529,13 +664,17 @@ Every zone on a map receives `zone_update` payloads like:
       "lng": -121.1,
       "caltopoRttMs": 1800,
       "lastSeenMs": 1710000005000,
-      "online": true
+      "online": true,
+      "btrxActive": false
     }
   ]
 }
 ```
 
 This is the server's current view of map membership, not a durable audit log.
+`btrxActive` is true only while that zone is online, its live connection
+currently reports an active BTRX scan, and the effective map is a real CalTopo
+incident map. Older clients can ignore the field.
 
 ## Persistence model
 

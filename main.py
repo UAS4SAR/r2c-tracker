@@ -1452,6 +1452,10 @@ class R2CZoneConnection:
         self.remote_video_control_enabled: bool = False
         self.video_inventory_reconciled: bool = False
         self.sent_confirmed_event_keys: set[str] = set()
+        # BTRX presence and digest rate-limit state are memory-only. They are
+        # never mirrored into r2c_zone_state.
+        self.btrx_active: bool = False
+        self.last_btrx_digest_ms: int = 0
 
 
 class ConnectedConfigSource:
@@ -1502,6 +1506,10 @@ class R2CCoordinationHub:
     VIDEO_THUMBNAIL_TTL_SECONDS = 90
     PEER_TRAFFIC_RETENTION_MS = 30_000
     PEER_TRAFFIC_RADIUS_M = 1609.344
+    BTRX_LOB_RETENTION_MS = 30_000
+    BTRX_LOB_RATE_LIMIT_MS = 2_000
+    BTRX_LOB_MAX_COUNT = 12
+    BTRX_OWN_SRC_MAX_COUNT = 16
 
     def __init__(self):
         self._lock = asyncio.Lock()
@@ -1518,6 +1526,9 @@ class R2CCoordinationHub:
         self._peer_traffic_by_map: dict[
             tuple[str, str], dict[tuple[str, str, str], dict]
         ] = {}
+        # Latest BTRX LOB digests are memory-only and expire after
+        # BTRX_LOB_RETENTION_MS. They are never written to SQL.
+        self._peer_btrx_by_map: dict[tuple[str, str], dict[str, dict]] = {}
         self._confirmation_event_seq: int = 0
         self._last_heartbeat_zone_update_ms_by_map: dict[tuple[str, str], int] = {}
         self._sweep_task: Optional[asyncio.Task] = None
@@ -2047,6 +2058,12 @@ class R2CCoordinationHub:
         )
 
     @classmethod
+    def _is_btrx_incident_map(cls, map_id: str) -> bool:
+        """BTRX presence and LOB relay apply only to real CalTopo incident maps."""
+        normalized = (map_id or "").strip()
+        return bool(normalized) and not normalized.startswith(cls.STANDALONE_PREFIX)
+
+    @classmethod
     def _sanitize_standalone_key(cls, value: str) -> str:
         key = re.sub(r"[^A-Za-z0-9_-]+", "_", value or "").strip("_")
         return key or "isolated"
@@ -2446,7 +2463,9 @@ class R2CCoordinationHub:
                 if tracked is conn:
                     conn.websocket = None
                     should_mark_zone_offline = True
+            conn.btrx_active = False
             if should_mark_zone_offline:
+                self._forget_btrx_lobs_locked(organization_id, map_id or "", zone_id, zone_guid)
                 self._forget_drone_confirmations_for_zone_locked(organization_id, map_id, zone_guid, zone_id)
                 for (owner_organization_id, owner_map_id, remote_id), owner in list(self._owners.items()):
                     if owner_organization_id != organization_id or owner_map_id != map_id or owner.get("source") != "confirmation":
@@ -2521,6 +2540,8 @@ class R2CCoordinationHub:
             await self._handle_sighting(websocket, payload)
         elif mtype == "traffic_position":
             await self._handle_traffic_position(websocket, payload)
+        elif mtype == "btrx_lob_digest":
+            await self._handle_btrx_lob_digest(websocket, payload)
         elif mtype == "drone_lost":
             await self._handle_drone_lost(websocket, payload)
         elif mtype == "drone_confirmed":
@@ -3420,6 +3441,10 @@ class R2CCoordinationHub:
             conn.lng = lng
             conn.caltopo_rtt_ms = self._parse_caltopo_rtt_ms(payload.get("caltopoRttMs"))
             conn.connection_state = "online"
+            conn.btrx_active = (
+                self._is_btrx_incident_map(map_id)
+                and self._parse_btrx_active(payload.get("btrxActive"))
+            )
             conn.hello_received_at_ms = now_ms
             conn.last_seen_ms = now_ms
             zones = self._zones_by_map.setdefault(self._scope_key(organization_id, map_id), {})
@@ -3486,6 +3511,8 @@ class R2CCoordinationHub:
         await self.broadcast_zone_update(organization_id, map_id)
         await self._send_recent_drone_confirmations(websocket, organization_id, map_id, now_ms)
         await self._send_recent_peer_traffic(websocket, organization_id, map_id, now_ms)
+        if conn.btrx_active:
+            await self._send_recent_btrx_lobs(websocket, organization_id, map_id, now_ms)
 
     async def _handle_idle(self, websocket: WebSocket, payload: dict):
         now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
@@ -3523,7 +3550,9 @@ class R2CCoordinationHub:
                 )
                 return
             conn.connection_state = requested_state
+            conn.btrx_active = False
             conn.last_seen_ms = now_ms
+            self._forget_btrx_lobs_locked(organization_id, map_id, zone_id, guid)
             name = conn.name
             lat = conn.lat
             lng = conn.lng
@@ -3565,6 +3594,8 @@ class R2CCoordinationHub:
         confirmation_replays: list[dict] = []
         owner_lease_expire_ms = 0
         old_map_id_for_update: Optional[str] = None
+        btrx_changed = False
+        btrx_turned_on = False
         async with self._lock:
             conn = self._connections.get(websocket)
             if conn is None:
@@ -3608,6 +3639,13 @@ class R2CCoordinationHub:
                             self._zones_by_map.pop(old_scope_key, None)
                     conn.map_id = resolved_map_id
                     conn.coordination_mode = resolved_mode
+                    if old_map_id_for_update:
+                        self._forget_btrx_lobs_locked(
+                            organization_id,
+                            old_map_id_for_update,
+                            old_zone_id or "",
+                            conn.guid or "",
+                        )
                     if old_zone_id:
                         self._zones_by_map.setdefault(self._scope_key(organization_id, resolved_map_id), {})[old_zone_id] = conn
                     logger.info(
@@ -3652,6 +3690,15 @@ class R2CCoordinationHub:
             app_version_code = conn.app_version_code
             reported_map_id = conn.reported_map_id
             coordination_mode = conn.coordination_mode
+            previous_btrx_active = conn.btrx_active
+            conn.btrx_active = (
+                self._is_btrx_incident_map(map_id or "")
+                and self._parse_btrx_active(payload.get("btrxActive"))
+            )
+            btrx_changed = previous_btrx_active != conn.btrx_active
+            btrx_turned_on = (not previous_btrx_active) and conn.btrx_active
+            if btrx_changed and not conn.btrx_active and map_id:
+                self._forget_btrx_lobs_locked(organization_id, map_id, zone_id or "", guid or "")
             if guid:
                 for (owner_organization_id, owner_map_id, remote_id), owner in self._owners.items():
                     if owner_organization_id == organization_id and owner.get("owner_guid") == guid:
@@ -3701,9 +3748,15 @@ class R2CCoordinationHub:
             "clientSeq": payload.get("seq"),
         }))
         if map_id:
-            await self.broadcast_zone_update(organization_id, map_id, force=False)
+            await self.broadcast_zone_update(
+                organization_id,
+                map_id,
+                force=btrx_changed,
+            )
         if old_map_id_for_update and old_map_id_for_update != map_id:
             await self.broadcast_zone_update(organization_id, old_map_id_for_update)
+        if btrx_turned_on and map_id:
+            await self._send_recent_btrx_lobs(websocket, organization_id, map_id, now_ms)
         for event in confirmation_replays:
             if map_id:
                 await self._broadcast_drone_confirmation(organization_id, map_id, event)
@@ -4100,6 +4153,255 @@ class R2CCoordinationHub:
         for report in reports:
             await self._writer.send_text(websocket, json.dumps(report))
 
+    def _forget_btrx_lobs_locked(
+        self,
+        organization_id: str,
+        map_id: str,
+        zone_id: str,
+        guid: str,
+    ):
+        if not map_id:
+            return
+        reports = self._peer_btrx_by_map.get(self._scope_key(organization_id, map_id))
+        if not reports:
+            return
+        for key in {zone_id, guid}:
+            if key:
+                reports.pop(key, None)
+        if not reports:
+            self._peer_btrx_by_map.pop(self._scope_key(organization_id, map_id), None)
+
+    def _prune_btrx_lobs_locked(self, scope_key: tuple[str, str], now_ms: int) -> dict[str, dict]:
+        reports = self._peer_btrx_by_map.get(scope_key, {})
+        cutoff_ms = now_ms - self.BTRX_LOB_RETENTION_MS
+        for key, stored in list(reports.items()):
+            if int(stored.get("receivedTs", 0)) < cutoff_ms:
+                reports.pop(key, None)
+        if not reports:
+            self._peer_btrx_by_map.pop(scope_key, None)
+            return {}
+        return reports
+
+    @staticmethod
+    def _parse_btrx_active(value) -> bool:
+        return value is True
+
+    @staticmethod
+    def _json_int(value):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    @staticmethod
+    def _json_number(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+
+    def _validate_btrx_lob(self, entry) -> Optional[dict]:
+        if not isinstance(entry, dict):
+            return None
+        src_id = self._json_int(entry.get("srcId"))
+        latitude = self._json_number(entry.get("lat"))
+        longitude = self._json_number(entry.get("lng"))
+        bearing = self._json_number(entry.get("brg"))
+        half_width = self._json_number(entry.get("hw"))
+        sample_ts = self._json_int(entry.get("ts"))
+        if (
+            src_id is None
+            or not (1 <= src_id <= 65535)
+            or latitude is None
+            or longitude is None
+            or not (-90.0 <= latitude <= 90.0)
+            or not (-180.0 <= longitude <= 180.0)
+            or bearing is None
+            or not (0.0 <= bearing < 360.0)
+            or half_width is None
+            or not (0.0 < half_width <= 90.0)
+            or sample_ts is None
+            or sample_ts <= 0
+        ):
+            return None
+        lob = {
+            "srcId": src_id,
+            "lat": latitude,
+            "lng": longitude,
+            "brg": bearing,
+            "hw": half_width,
+            "ts": sample_ts,
+        }
+        if "rssi" in entry:
+            rssi = self._json_int(entry.get("rssi"))
+            if rssi is None or not (-127 <= rssi <= 0):
+                return None
+            lob["rssi"] = rssi
+        if "rng" in entry:
+            range_m = self._json_int(entry.get("rng"))
+            if range_m is None or not (1 <= range_m <= 5000):
+                return None
+            lob["rng"] = range_m
+        if "co" in entry:
+            company_id = self._json_int(entry.get("co"))
+            if company_id is None or not (0 <= company_id <= 65535):
+                return None
+            lob["co"] = company_id
+        if "cls" in entry:
+            dev_class = self._json_int(entry.get("cls"))
+            if dev_class is None or not (0 <= dev_class <= 6):
+                return None
+            lob["cls"] = dev_class
+        if "tier" in entry:
+            tier = self._json_int(entry.get("tier"))
+            if tier is None or tier not in {1, 2}:
+                return None
+            lob["tier"] = tier
+        return lob
+
+    def _normalize_btrx_lob_digest(self, payload: dict, now_ms: int) -> Optional[dict]:
+        version = self._json_int(payload.get("v"))
+        source_epoch = payload.get("sourceEpoch")
+        sequence = self._json_int(payload.get("seq"))
+        sample_ts = self._json_int(payload.get("sampleTs"))
+        lobs = payload.get("lobs")
+        if (
+            version != 1
+            or not isinstance(source_epoch, str)
+            or not source_epoch.strip()
+            or len(source_epoch.strip()) > 64
+            or sequence is None
+            or sequence < 0
+            or sample_ts is None
+            or sample_ts <= 0
+            or sample_ts > now_ms + 60_000
+            or not isinstance(lobs, list)
+            or len(lobs) > self.BTRX_LOB_MAX_COUNT
+        ):
+            return None
+        digest = {
+            "v": 1,
+            "sourceEpoch": source_epoch.strip(),
+            "seq": sequence,
+            "sampleTs": sample_ts,
+            "lobs": [
+                lob
+                for lob in (self._validate_btrx_lob(entry) for entry in lobs)
+                if lob is not None
+            ],
+        }
+        if "drone" in payload:
+            drone = payload.get("drone")
+            if not isinstance(drone, str) or len(drone) > 64:
+                return None
+            if drone:
+                digest["drone"] = drone
+        if "ownSrcIds" in payload:
+            own_src_ids = payload.get("ownSrcIds")
+            if (
+                not isinstance(own_src_ids, list)
+                or len(own_src_ids) > self.BTRX_OWN_SRC_MAX_COUNT
+            ):
+                return None
+            parsed_ids = []
+            for value in own_src_ids:
+                src_id = self._json_int(value)
+                if src_id is None or not (1 <= src_id <= 65535):
+                    return None
+                parsed_ids.append(src_id)
+            digest["ownSrcIds"] = parsed_ids
+        return digest
+
+    async def _handle_btrx_lob_digest(self, websocket: WebSocket, payload: dict):
+        """Fan out short-lived BTRX lines of bearing to active incident peers.
+
+        Digests stay in memory for reconnect replay and never persist, assign
+        ownership, or carry raw BLE addresses.
+        """
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        digest = self._normalize_btrx_lob_digest(payload, now_ms)
+        if digest is None:
+            return
+        async with self._lock:
+            organization_id, map_id, from_zone_id, guid = self._message_context(websocket, payload)
+            conn = self._connections.get(websocket)
+            if (
+                conn is None
+                or not map_id
+                or not from_zone_id
+                or not self._is_btrx_incident_map(map_id)
+                or not conn.btrx_active
+                or conn.connection_state != "online"
+            ):
+                return
+            if (
+                conn.last_btrx_digest_ms > 0
+                and now_ms - conn.last_btrx_digest_ms < self.BTRX_LOB_RATE_LIMIT_MS
+            ):
+                return
+            scope_key = self._scope_key(organization_id, map_id)
+            reports = self._peer_btrx_by_map.setdefault(scope_key, {})
+            report_key = guid or from_zone_id
+            previous = reports.get(report_key)
+            if (
+                previous is not None
+                and previous.get("sourceEpoch") == digest["sourceEpoch"]
+                and int(previous.get("seq", -1)) >= digest["seq"]
+            ):
+                return
+            report = {
+                "type": "peer_btrx_lob_digest",
+                "mapId": map_id,
+                "fromZoneId": from_zone_id,
+                "receivedTs": now_ms,
+                **digest,
+            }
+            reports[report_key] = report
+            conn.last_btrx_digest_ms = now_ms
+            self._prune_btrx_lobs_locked(scope_key, now_ms)
+            recipients = [
+                zone.websocket
+                for zone in self._zones_by_map.get(scope_key, {}).values()
+                if (
+                    zone.websocket is not None
+                    and zone.websocket is not websocket
+                    and zone.connection_state == "online"
+                    and zone.btrx_active
+                )
+            ]
+            lob_count = len(report.get("lobs", []))
+            own_src_count = len(report.get("ownSrcIds", []))
+        await self._writer.broadcast(recipients, json.dumps(report))
+        logger.info(
+            "r2c peer_btrx_lob_digest: map=%s from_zone=%s lob_count=%s own_src_count=%s recipients=%s",
+            map_id,
+            from_zone_id,
+            lob_count,
+            own_src_count,
+            len(recipients),
+        )
+
+    async def _send_recent_btrx_lobs(
+        self, websocket: WebSocket, organization_id: str, map_id: str, now_ms: int
+    ):
+        async with self._lock:
+            recipient = self._connections.get(websocket)
+            if (
+                recipient is None
+                or not self._is_btrx_incident_map(map_id)
+                or not recipient.btrx_active
+                or recipient.connection_state != "online"
+            ):
+                return
+            reports = [
+                dict(report)
+                for report in self._prune_btrx_lobs_locked(
+                    self._scope_key(organization_id, map_id), now_ms
+                ).values()
+                if str(report.get("fromZoneId", "")) != recipient.zone_id
+            ]
+        for report in reports:
+            await self._writer.send_text(websocket, json.dumps(report))
+
     async def _handle_drone_confirmed(self, websocket: WebSocket, payload: dict):
         remote_id = payload.get("remoteId", "")
         now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
@@ -4290,7 +4592,13 @@ class R2CCoordinationHub:
                         "caltopoRttMs": zone.caltopo_rtt_ms,
                         "lastSeenMs": zone.last_seen_ms,
                         "online": zone.websocket is not None and zone.connection_state == "online",
-                        "connectionState": zone.connection_state
+                        "connectionState": zone.connection_state,
+                        "btrxActive": (
+                            zone.websocket is not None
+                            and zone.connection_state == "online"
+                            and zone.btrx_active
+                            and self._is_btrx_incident_map(zone.map_id or map_id)
+                        ),
                     }
                     for zone in zones if zone.zone_id
                 ]
