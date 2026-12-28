@@ -1,4 +1,4 @@
-v1.4.99:
+v1.4.99: deployed
 * Accept optional BTRX presence (btrxActive) on zone hello and heartbeat, and publish it for each zone in zone_update so peer tablets can see which zones have an active BTRX scan. A presence change broadcasts zone_update immediately, and older apps that omit the field remain compatible.
 * Relay validated BTRX line-of-bearing digests (btrx_lob_digest) to other BTRX-active zones on the same organization and incident map as peer_btrx_lob_digest, with up to 30 seconds of in-memory replay for reconnecting or late-joining zones. Digests are not stored in the database.
 * Limit BTRX presence and LOB relay to real CalTopo incident maps; Standalone_* proximity groups ignore btrxActive and drop digest traffic.
