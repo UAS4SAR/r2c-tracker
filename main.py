@@ -2058,6 +2058,12 @@ class R2CCoordinationHub:
         )
 
     @classmethod
+    def _is_btrx_incident_map(cls, map_id: str) -> bool:
+        """BTRX presence and LOB relay apply only to real CalTopo incident maps."""
+        normalized = (map_id or "").strip()
+        return bool(normalized) and not normalized.startswith(cls.STANDALONE_PREFIX)
+
+    @classmethod
     def _sanitize_standalone_key(cls, value: str) -> str:
         key = re.sub(r"[^A-Za-z0-9_-]+", "_", value or "").strip("_")
         return key or "isolated"
@@ -3435,7 +3441,10 @@ class R2CCoordinationHub:
             conn.lng = lng
             conn.caltopo_rtt_ms = self._parse_caltopo_rtt_ms(payload.get("caltopoRttMs"))
             conn.connection_state = "online"
-            conn.btrx_active = self._parse_btrx_active(payload.get("btrxActive"))
+            conn.btrx_active = (
+                self._is_btrx_incident_map(map_id)
+                and self._parse_btrx_active(payload.get("btrxActive"))
+            )
             conn.hello_received_at_ms = now_ms
             conn.last_seen_ms = now_ms
             zones = self._zones_by_map.setdefault(self._scope_key(organization_id, map_id), {})
@@ -3597,10 +3606,6 @@ class R2CCoordinationHub:
             incoming_rtt_ms = self._parse_caltopo_rtt_ms(payload.get("caltopoRttMs"))
             if incoming_rtt_ms > 0:
                 conn.caltopo_rtt_ms = incoming_rtt_ms
-            previous_btrx_active = conn.btrx_active
-            conn.btrx_active = self._parse_btrx_active(payload.get("btrxActive"))
-            btrx_changed = previous_btrx_active != conn.btrx_active
-            btrx_turned_on = (not previous_btrx_active) and conn.btrx_active
             conn.last_seen_ms = now_ms
             if conn.coordination_mode == self.COORDINATION_MODE_STANDALONE:
                 resolved_map_id, resolved_mode = self._resolve_coordination_map_id(
@@ -3685,6 +3690,13 @@ class R2CCoordinationHub:
             app_version_code = conn.app_version_code
             reported_map_id = conn.reported_map_id
             coordination_mode = conn.coordination_mode
+            previous_btrx_active = conn.btrx_active
+            conn.btrx_active = (
+                self._is_btrx_incident_map(map_id or "")
+                and self._parse_btrx_active(payload.get("btrxActive"))
+            )
+            btrx_changed = previous_btrx_active != conn.btrx_active
+            btrx_turned_on = (not previous_btrx_active) and conn.btrx_active
             if btrx_changed and not conn.btrx_active and map_id:
                 self._forget_btrx_lobs_locked(organization_id, map_id, zone_id or "", guid or "")
             if guid:
@@ -4316,6 +4328,7 @@ class R2CCoordinationHub:
                 conn is None
                 or not map_id
                 or not from_zone_id
+                or not self._is_btrx_incident_map(map_id)
                 or not conn.btrx_active
                 or conn.connection_state != "online"
             ):
@@ -4374,6 +4387,7 @@ class R2CCoordinationHub:
             recipient = self._connections.get(websocket)
             if (
                 recipient is None
+                or not self._is_btrx_incident_map(map_id)
                 or not recipient.btrx_active
                 or recipient.connection_state != "online"
             ):
@@ -4583,6 +4597,7 @@ class R2CCoordinationHub:
                             zone.websocket is not None
                             and zone.connection_state == "online"
                             and zone.btrx_active
+                            and self._is_btrx_incident_map(zone.map_id or map_id)
                         ),
                     }
                     for zone in zones if zone.zone_id

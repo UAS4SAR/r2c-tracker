@@ -2212,6 +2212,74 @@ class R2CCoordinationHubTest(unittest.IsolatedAsyncioTestCase):
             for text in org_b_socket.sent_texts
         ))
 
+    async def test_standalone_groups_ignore_btrx_active_and_do_not_relay_lobs(self):
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "hello",
+            "mapId": "",
+            "zoneId": "zone-alpha",
+            "guid": "zone-alpha",
+            "name": "Alpha",
+            "lat": 39.15306,
+            "lng": -121.13296,
+            "btrxActive": True,
+        })
+        await self.hub.handle_message(self.ws_bravo, {
+            "type": "hello",
+            "mapId": "profile:home-default:incident:Training:op:1",
+            "zoneId": "zone-bravo",
+            "guid": "zone-bravo",
+            "name": "Bravo",
+            "lat": 39.15307,
+            "lng": -121.13298,
+            "btrxActive": True,
+        })
+
+        alpha = self.hub._connections[self.ws_alpha]
+        bravo = self.hub._connections[self.ws_bravo]
+        self.assertEqual(alpha.map_id, bravo.map_id)
+        self.assertTrue(alpha.map_id.startswith("Standalone_"))
+        self.assertFalse(alpha.btrx_active)
+        self.assertFalse(bravo.btrx_active)
+
+        await self.hub.handle_message(self.ws_alpha, {
+            "type": "heartbeat",
+            "seq": 1,
+            "lat": 39.15306,
+            "lng": -121.13296,
+            "btrxActive": True,
+        })
+        await self.hub.handle_message(self.ws_bravo, {
+            "type": "heartbeat",
+            "seq": 2,
+            "lat": 39.15307,
+            "lng": -121.13298,
+            "btrxActive": True,
+        })
+        self.assertFalse(alpha.btrx_active)
+        self.assertFalse(bravo.btrx_active)
+
+        self.ws_bravo.sent_texts.clear()
+        await self.hub.broadcast_zone_update("legacy", alpha.map_id)
+        alpha_zone = self._zone_from_latest_update(self.ws_bravo, "zone-alpha")
+        bravo_zone = self._zone_from_latest_update(self.ws_bravo, "zone-bravo")
+        self.assertFalse(alpha_zone["btrxActive"])
+        self.assertFalse(bravo_zone["btrxActive"])
+
+        self.ws_alpha.sent_texts.clear()
+        self.ws_bravo.sent_texts.clear()
+        await self.hub.handle_message(self.ws_alpha, self._btrx_digest(now_ms, seq=1))
+        self.assertFalse(any(
+            json.loads(text).get("type") == "peer_btrx_lob_digest"
+            for text in self.ws_bravo.sent_texts
+        ))
+        self.assertFalse(any(
+            json.loads(text).get("type") == "peer_btrx_lob_digest"
+            for text in self.ws_alpha.sent_texts
+        ))
+        scope = self.hub._scope_key("legacy", alpha.map_id)
+        self.assertFalse(self.hub._peer_btrx_by_map.get(scope))
+
 
 class TrackerTokenNormalizationTest(unittest.TestCase):
     def test_normalize_tracker_token_trims_whitespace(self):

@@ -105,8 +105,12 @@ Effects:
 - the joining zone receives any recent, still-valid `drone_confirmed` events
 - optional `btrxActive` records whether this zone currently has an airborne
   BTRX scan session; omitted or non-boolean values are treated as `false`
-- a joining zone that reports `btrxActive: true` also receives recent
-  `peer_btrx_lob_digest` messages still held in the 30-second replay buffer
+- BTRX presence is incident-map only. If the effective coordination key is a
+  `Standalone_*` proximity group, the tracker stores `btrxActive` as `false`
+  even when the client reports `true`
+- a joining zone that reports `btrxActive: true` on a real CalTopo incident
+  map also receives recent `peer_btrx_lob_digest` messages still held in the
+  30-second replay buffer
 - `idleRecommended` and `idleParkSec` are advisory; older clients can ignore
   them and newer clients can use them to park without keeping Cloud Run active
 - `recommendedAppVersionCode` and `updateUrl` are optional upgrade advisories;
@@ -166,7 +170,8 @@ Effects:
 
 - zone position, CalTopo RTT, and `lastSeenMs` are refreshed
 - optional `btrxActive` updates the zone's in-memory BTRX presence flag;
-  omitted or non-boolean values are treated as `false`
+  omitted or non-boolean values are treated as `false`. The flag is forced
+  `false` while the effective coordination key is a `Standalone_*` group
 - standalone zones may rehome to a better effective coordination map
 - leases are extended for drones owned by this zone's `guid`
 - `ownerLeaseExpireTs` reports the furthest lease expiry extended by this
@@ -534,10 +539,15 @@ BTRX-equipped zones may share compact lines of bearing so peer tablets can
 cross-fix the same `srcId`. The tracker relays validated digests only; it does
 not triangulate, classify searchers, persist LOBs, or accept raw BLE addresses.
 
+BTRX coordination is limited to real CalTopo incident maps. `Standalone_*`
+proximity groups ignore `btrxActive` and do not accept, store, replay, or fan
+out `btrx_lob_digest`. A standalone client that has adopted a nearby mapped
+incident key is on that real map and may participate.
+
 `btrxActive` is stored on the live websocket connection only. It is not written
 to `r2c_zone_state`. `zone_update.zones[]` reports `btrxActive: true` only when
-the zone is online and the connection flag is set. Disconnect and `idle` clear
-the flag.
+the zone is online, the connection flag is set, and the effective map is a real
+CalTopo incident map. Disconnect and `idle` clear the flag.
 
 Client sends:
 
@@ -662,8 +672,9 @@ Every zone on a map receives `zone_update` payloads like:
 ```
 
 This is the server's current view of map membership, not a durable audit log.
-`btrxActive` is true only while that zone is online and its live connection
-currently reports an active BTRX scan. Older clients can ignore the field.
+`btrxActive` is true only while that zone is online, its live connection
+currently reports an active BTRX scan, and the effective map is a real CalTopo
+incident map. Older clients can ignore the field.
 
 ## Persistence model
 
